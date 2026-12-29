@@ -19,3 +19,31 @@
 &panel {
 	compatible = "samsung,ams639rq08";
 };
+
+&tlmm {
+	davinci_ts_reset_active: ts-reset-active-state {
+		pins = "gpio8";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+	};
+
+	davinci_ts_int_active: ts-int-active-state {
+		pins = "gpio9";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+	};
+};
+
+&i2c7 {
+	clock-frequency = <400000>;
+};
+
+&touchscreen {
+	avdd-gpios = <&tlmm 5 GPIO_ACTIVE_HIGH>;
+	vddio-supply = <&vreg_l13a_1p8>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&davinci_ts_reset_active &davinci_ts_int_active>;
+	panel = <&panel>;
+};
