@@ -197,7 +197,6 @@ static irqreturn_t goodix_gtx8_irq(int irq, void *data)
 			cd->dev, "failed to get event head data: %d\n", error);
 		goto out;
 	}
-
 	/*
 	 * Both IC types have the same data in the header, just at different
 	 * offsets
@@ -288,9 +287,41 @@ static int goodix_gtx8_input_dev_config(struct goodix_gtx8_core *cd)
 	return 0;
 }
 
+static int goodix_gtx8_wake(struct goodix_gtx8_core *cd)
+{
+	const u8 close_hid[] = { 0xaa, 0x00, 0x56 };
+	const u8 wake = 0xaa;
+	u8 status;
+	int error;
+
+	error = regmap_raw_read(cd->regmap, 0x8040, &status, 1);
+	if (error)
+		return error;
+
+	error = regmap_raw_write(cd->regmap, 0x8040, close_hid,
+				 sizeof(close_hid));
+	if (error)
+		return error;
+	msleep(110);
+
+	error = regmap_raw_write(cd->regmap, 0x30f0, &wake, 1);
+	if (error)
+		return error;
+	usleep_range(1000, 1100);
+
+	error = regmap_raw_read(cd->regmap, 0x3100, &status, 1);
+	if (error)
+		return error;
+	dev_dbg(cd->dev, "wake status 3100: %02x\n", status);
+
+	return 0;
+}
+
 static int goodix_gtx8_read_version(struct goodix_gtx8_core *cd)
 {
-	int error;
+	u8 initial_version[sizeof(cd->fw_version)];
+	int error, off, found_offset = -1;
+	bool initial_valid;
 
 	/*
 	 * The vendor driver reads a whole lot more data to calculate and
@@ -309,17 +340,47 @@ static int goodix_gtx8_read_version(struct goodix_gtx8_core *cd)
 	 * Since we don't verify the checksum, do a basic check that the
 	 * product ID meets expectations
 	 */
-	if (memcmp(cd->fw_version.product_id, cd->ic_data->product_id,
-		   sizeof(cd->fw_version.product_id))) {
-		dev_err(cd->dev, "unexpected product ID, got: %c%c%c%c\n",
-			cd->fw_version.product_id[0],
-			cd->fw_version.product_id[1],
-			cd->fw_version.product_id[2],
-			cd->fw_version.product_id[3]);
-		return -EINVAL;
+	initial_valid = !memcmp(cd->fw_version.product_id, cd->ic_data->product_id,
+				sizeof(cd->fw_version.product_id));
+	memcpy(initial_version, &cd->fw_version, sizeof(initial_version));
+	if (!initial_valid && !memcmp(cd->ic_data->product_id, "9886", 4)) {
+		for (off = 0; off <= (int)sizeof(initial_version) - 4; off++) {
+			if (!memcmp(initial_version + off, "9886", 4)) {
+				found_offset = off;
+				break;
+			}
+		}
 	}
 
-	return 0;
+	error = goodix_gtx8_wake(cd);
+	if (error) {
+		dev_err(cd->dev, "wake I2C error: %d\n", error);
+		return error;
+	}
+	if (initial_valid)
+		return 0;
+
+	error = regmap_raw_read(cd->regmap, cd->ic_data->fw_version_addr,
+				&cd->fw_version, sizeof(cd->fw_version));
+	if (error)
+		return error;
+	if (!memcmp(cd->fw_version.product_id, cd->ic_data->product_id,
+		    sizeof(cd->fw_version.product_id)))
+		return 0;
+
+	if (found_offset >= 0) {
+		dev_info(cd->dev, "found 9886 at offset %d in initial version\n",
+			 found_offset);
+		memcpy(cd->fw_version.product_id, "9886", 4);
+		return 0;
+	}
+
+	dev_err(cd->dev, "unexpected product ID, got: %c%c%c%c\n",
+		cd->fw_version.product_id[0],
+		cd->fw_version.product_id[1],
+		cd->fw_version.product_id[2],
+		cd->fw_version.product_id[3]);
+	return -EINVAL;
 }
 
 static int goodix_gtx8_dev_confirm(struct goodix_gtx8_core *cd)
@@ -365,13 +426,16 @@ static int goodix_gtx8_power_on(struct goodix_gtx8_core *cd)
 		goto err_vddio_disable;
 	}
 
+	if (cd->avdd_gpio)
+		gpiod_set_value_cansleep(cd->avdd_gpio, 1);
+
 	/* Vendors usually configure the power on delay as 300ms */
 	msleep(GOODIX_GTX8_POWER_ON_DELAY_MS);
 
 	gpiod_set_value_cansleep(cd->reset_gpio, 0);
 
-	/* Vendor waits 5ms for firmware to initialize */
-	usleep_range(5000, 5100);
+	/* Allow the controller to initialize after reset is released. */
+	msleep(100);
 
 	error = goodix_gtx8_dev_confirm(cd);
 	if (error)
@@ -384,6 +448,8 @@ static int goodix_gtx8_power_on(struct goodix_gtx8_core *cd)
 
 err_dev_reset:
 	gpiod_set_value_cansleep(cd->reset_gpio, 1);
+	if (cd->avdd_gpio)
+		gpiod_set_value_cansleep(cd->avdd_gpio, 0);
 	regulator_disable(cd->avdd);
 err_vddio_disable:
 	regulator_disable(cd->vddio);
@@ -393,18 +459,86 @@ err_vddio_disable:
 static void goodix_gtx8_power_off(struct goodix_gtx8_core *cd)
 {
 	gpiod_set_value_cansleep(cd->reset_gpio, 1);
+	if (cd->avdd_gpio)
+		gpiod_set_value_cansleep(cd->avdd_gpio, 0);
 	regulator_disable(cd->avdd);
 	regulator_disable(cd->vddio);
 }
 
+/* Called with state_lock held. The IRQ is requested before this is used. */
+static int goodix_gtx8_update_state(struct goodix_gtx8_core *cd)
+{
+	bool want_power = !cd->system_suspended &&
+			  (!cd->follows_panel || cd->panel_ready);
+	int error;
+
+	if (want_power && !cd->powered) {
+		error = goodix_gtx8_power_on(cd);
+		if (error)
+			return error;
+		error = goodix_gtx8_wake(cd);
+		if (error) {
+			goodix_gtx8_power_off(cd);
+			return error;
+		}
+		cd->powered = true;
+		if (!cd->irq_enabled) {
+			enable_irq(cd->irq);
+			cd->irq_enabled = true;
+		}
+	} else if (!want_power && cd->powered) {
+		if (cd->irq_enabled) {
+			disable_irq(cd->irq);
+			cd->irq_enabled = false;
+		}
+		goodix_gtx8_power_off(cd);
+		cd->powered = false;
+	}
+
+	return 0;
+}
+
+static int goodix_gtx8_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct goodix_gtx8_core *cd =
+		container_of(follower, struct goodix_gtx8_core, panel_follower);
+	int error;
+
+	mutex_lock(&cd->state_lock);
+	cd->panel_ready = true;
+	error = goodix_gtx8_update_state(cd);
+	mutex_unlock(&cd->state_lock);
+	return error;
+}
+
+static int goodix_gtx8_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct goodix_gtx8_core *cd =
+		container_of(follower, struct goodix_gtx8_core, panel_follower);
+	int error;
+
+	mutex_lock(&cd->state_lock);
+	cd->panel_ready = false;
+	error = goodix_gtx8_update_state(cd);
+	mutex_unlock(&cd->state_lock);
+	return error;
+}
+
+static const struct drm_panel_follower_funcs goodix_gtx8_panel_funcs = {
+	.panel_prepared = goodix_gtx8_panel_prepared,
+	.panel_unpreparing = goodix_gtx8_panel_unpreparing,
+};
+
 static int goodix_gtx8_suspend(struct device *dev)
 {
 	struct goodix_gtx8_core *cd = dev_get_drvdata(dev);
+	int error;
 
-	disable_irq(cd->irq);
-	goodix_gtx8_power_off(cd);
-
-	return 0;
+	mutex_lock(&cd->state_lock);
+	cd->system_suspended = true;
+	error = goodix_gtx8_update_state(cd);
+	mutex_unlock(&cd->state_lock);
+	return error;
 }
 
 static int goodix_gtx8_resume(struct device *dev)
@@ -412,13 +546,11 @@ static int goodix_gtx8_resume(struct device *dev)
 	struct goodix_gtx8_core *cd = dev_get_drvdata(dev);
 	int error;
 
-	error = goodix_gtx8_power_on(cd);
-	if (error)
-		return error;
-
-	enable_irq(cd->irq);
-
-	return 0;
+	mutex_lock(&cd->state_lock);
+	cd->system_suspended = false;
+	error = goodix_gtx8_update_state(cd);
+	mutex_unlock(&cd->state_lock);
+	return error;
 }
 
 EXPORT_GPL_SIMPLE_DEV_PM_OPS(goodix_gtx8_pm_ops, goodix_gtx8_suspend,
@@ -428,7 +560,12 @@ static void goodix_gtx8_power_off_act(void *data)
 {
 	struct goodix_gtx8_core *cd = data;
 
-	goodix_gtx8_power_off(cd);
+	mutex_lock(&cd->state_lock);
+	if (cd->powered) {
+		goodix_gtx8_power_off(cd);
+		cd->powered = false;
+	}
+	mutex_unlock(&cd->state_lock);
 }
 
 static int goodix_gtx8_probe(struct i2c_client *client)
@@ -446,6 +583,7 @@ static int goodix_gtx8_probe(struct i2c_client *client)
 		return PTR_ERR(regmap);
 
 	cd->dev = &client->dev;
+	mutex_init(&cd->state_lock);
 	cd->irq = client->irq;
 	cd->regmap = regmap;
 	cd->ic_data = i2c_get_match_data(client);
@@ -460,6 +598,11 @@ static int goodix_gtx8_probe(struct i2c_client *client)
 	if (IS_ERR(cd->reset_gpio))
 		return dev_err_probe(cd->dev, PTR_ERR(cd->reset_gpio),
 				     "Failed to request reset GPIO\n");
+
+	cd->avdd_gpio = devm_gpiod_get_optional(cd->dev, "avdd", GPIOD_OUT_LOW);
+	if (IS_ERR(cd->avdd_gpio))
+		return dev_err_probe(cd->dev, PTR_ERR(cd->avdd_gpio),
+				     "Failed to request AVDD GPIO\n");
 
 	cd->avdd = devm_regulator_get(cd->dev, "avdd");
 	if (IS_ERR(cd->avdd))
@@ -476,6 +619,7 @@ static int goodix_gtx8_probe(struct i2c_client *client)
 		dev_err(cd->dev, "failed power on");
 		return error;
 	}
+	cd->powered = true;
 
 	error = devm_add_action_or_reset(cd->dev, goodix_gtx8_power_off_act,
 					 cd);
@@ -501,8 +645,25 @@ static int goodix_gtx8_probe(struct i2c_client *client)
 		dev_err(cd->dev, "request threaded IRQ failed: %d\n", error);
 		return error;
 	}
+	cd->irq_enabled = true;
 
 	dev_set_drvdata(cd->dev, cd);
+
+	cd->follows_panel = drm_is_panel_follower(cd->dev);
+	if (cd->follows_panel) {
+		/* Start inactive; add_follower calls back if already prepared. */
+		mutex_lock(&cd->state_lock);
+		error = goodix_gtx8_update_state(cd);
+		mutex_unlock(&cd->state_lock);
+		if (error)
+			return error;
+
+		cd->panel_follower.funcs = &goodix_gtx8_panel_funcs;
+		error = devm_drm_panel_add_follower(cd->dev, &cd->panel_follower);
+		if (error)
+			return dev_err_probe(cd->dev, error,
+					     "failed to follow panel\n");
+	}
 
 	dev_dbg(cd->dev,
 		"Goodix GT%c%c%c%c Touchscreen Controller, Version %d.%d.%d.%d\n",

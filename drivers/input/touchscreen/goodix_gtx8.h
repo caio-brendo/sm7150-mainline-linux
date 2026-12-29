@@ -2,6 +2,9 @@
 #ifndef __GOODIX_GTX8_H__
 #define __GOODIX_GTX8_H__
 
+#include <drm/drm_panel.h>
+#include <linux/mutex.h>
+
 #define GOODIX_GTX8_NORMAL_RESET_DELAY_MS	100
 #define GOODIX_GTX8_POWER_ON_DELAY_MS		300
 
@@ -122,10 +125,18 @@ struct goodix_gtx8_fw_version {
 
 struct goodix_gtx8_core {
 	struct device *dev;
+	struct drm_panel_follower panel_follower;
+	struct mutex state_lock;
+	bool follows_panel;
+	bool panel_ready;
+	bool system_suspended;
+	bool powered;
+	bool irq_enabled;
 	struct regmap *regmap;
 	struct regulator *avdd;
 	struct regulator *vddio;
 	struct gpio_desc *reset_gpio;
+	struct gpio_desc *avdd_gpio;
 	struct touchscreen_properties props;
 	struct goodix_gtx8_fw_version fw_version;
 	struct input_dev *input_dev;
